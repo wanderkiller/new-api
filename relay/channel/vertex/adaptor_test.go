@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -149,4 +151,51 @@ func TestConvertOpenAIRequestGeminiOpenAICompatibilitySignsUnsignedToolCallSteps
 	assert.JSONEq(t,
 		`[{"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{}"},"extra_content":{"google":{"thought_signature":"`+thoughtSignatureBypassValue+`"}}},{"id":"call_c","type":"function","function":{"name":"lookup","arguments":"{}"}}]`,
 		string(request.Messages[3].ToolCalls))
+}
+
+func TestConvertClaudeRequestGeminiModelsUseTheUpstreamFormat(t *testing.T) {
+	tests := []struct {
+		name     string
+		compat   bool
+		expected []string
+	}{
+		{name: "OpenAI compatibility", compat: true, expected: []string{`"model":"google/gemini-3.8-flash"`, `"messages":`, `"type":"function"`, thoughtSignatureBypassValue}},
+		{name: "native Gemini", expected: []string{`"contents":`, `"functionDeclarations":`, `"functionResponse":`}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := &relaycommon.RelayInfo{
+				RelayFormat:     types.RelayFormatClaude,
+				OriginModelName: "gemini-flash",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       constant.ChannelTypeVertexAi,
+					UpstreamModelName: "gemini-3.8-flash",
+					ChannelOtherSettings: dto.ChannelOtherSettings{
+						VertexGeminiOpenAICompatEnabled: tt.compat,
+					},
+				},
+			}
+			var request dto.ClaudeRequest
+			require.NoError(t, common.UnmarshalJsonStr(`{"model":"gemini-3.8-flash","max_tokens":64,
+				"tools":[{"name":"lookup","description":"Look up.","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}],
+				"messages":[{"role":"user","content":"question"},
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"lookup","input":{"q":"x"}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}]}`, &request))
+			adaptor := &Adaptor{}
+			adaptor.Init(info)
+
+			converted, err := adaptor.ConvertClaudeRequest(c, info, &request)
+			require.NoError(t, err)
+			body, err := common.Marshal(converted)
+			require.NoError(t, err)
+
+			for _, fragment := range tt.expected {
+				assert.Contains(t, string(body), fragment)
+			}
+			assert.NotContains(t, string(body), "anthropic_version")
+		})
+	}
 }

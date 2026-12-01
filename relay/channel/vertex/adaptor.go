@@ -1,6 +1,8 @@
 package vertex
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +24,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const (
@@ -156,7 +160,10 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 		strings.Contains(info.UpstreamModelName, "-maas") {
 		a.RequestMode = RequestModeOpenSource
 	} else if info.ChannelOtherSettings.VertexGeminiOpenAICompatEnabled &&
+		info.RelayMode != constant.RelayModeResponses &&
 		isVertexGeminiOpenAICompatibleModel(info) {
+		// The OpenAI-compatible endpoint serves Chat Completions only, so a
+		// Responses request uses the native Gemini conversion.
 		a.RequestMode = RequestModeOpenSource
 	} else {
 		a.RequestMode = RequestModeGemini
@@ -433,8 +440,19 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	// TODO implement me
-	return nil, errors.New("not implemented")
+	if a.RequestMode != RequestModeGemini || !isVertexGeminiModel(info.UpstreamModelName) {
+		return nil, errors.New("not implemented")
+	}
+	geminiAdaptor := gemini.Adaptor{}
+	converted, err := geminiAdaptor.ConvertOpenAIResponsesRequest(c, info, request)
+	if err != nil {
+		return nil, err
+	}
+	if geminiRequest, ok := converted.(*dto.GeminiChatRequest); ok && model_setting.GetGeminiSettings().RemoveFunctionResponseIdEnabled {
+		removeFunctionCallIDs(geminiRequest)
+	}
+	c.Set("request_model", request.Model)
+	return converted, nil
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
@@ -442,6 +460,17 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
+	if info.RelayMode == constant.RelayModeResponses && a.RequestMode == RequestModeGemini {
+		if info.IsStream {
+			return gemini.GeminiResponsesStreamHandler(c, info, resp)
+		}
+		return gemini.GeminiResponsesHandler(c, info, resp)
+	}
+	if a.RequestMode == RequestModeOpenSource && isVertexGeminiModel(info.UpstreamModelName) {
+		if newAPIError := countReasoningInCompletionTokens(resp, info.IsStream); newAPIError != nil {
+			return nil, newAPIError
+		}
+	}
 	claudeAdaptor := claude.Adaptor{}
 	if info.IsStream {
 		switch a.RequestMode {
@@ -495,4 +524,108 @@ func (a *Adaptor) GetModelList() []string {
 
 func (a *Adaptor) GetChannelName() string {
 	return ChannelName
+}
+
+// countReasoningInCompletionTokens rewrites the usage of Vertex's
+// OpenAI-compatible Gemini endpoint to OpenAI semantics before the response
+// is relayed and billed. That endpoint reports thinking tokens outside
+// completion_tokens (prompt + completion + reasoning = total), while OpenAI
+// and the native Gemini conversion count them inside completion_tokens; left
+// as is, thinking tokens would be neither billed nor shown as output.
+func countReasoningInCompletionTokens(resp *http.Response, stream bool) *types.NewAPIError {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	if stream {
+		resp.Body = newReasoningUsageStream(resp.Body)
+		return nil
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	body = reasoningInCompletionUsage(body)
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.ContentLength = int64(len(body))
+	return nil
+}
+
+// reasoningInCompletionUsage adds reasoning_tokens to completion_tokens when
+// the reported total shows they were counted separately. A usage object that
+// already counts them (prompt + completion = total) is left unchanged.
+func reasoningInCompletionUsage(payload []byte) []byte {
+	if !bytes.Contains(payload, []byte(`"reasoning_tokens"`)) {
+		return payload
+	}
+	usage := gjson.GetBytes(payload, "usage")
+	if !usage.IsObject() {
+		return payload
+	}
+	prompt := usage.Get("prompt_tokens").Int()
+	completion := usage.Get("completion_tokens").Int()
+	reasoning := usage.Get("completion_tokens_details.reasoning_tokens").Int()
+	total := usage.Get("total_tokens").Int()
+	if prompt < 0 || completion < 0 || reasoning <= 0 || prompt+completion+reasoning > total {
+		return payload
+	}
+	updated, err := sjson.SetBytes(payload, "usage.completion_tokens", completion+reasoning)
+	if err != nil {
+		return payload
+	}
+	return updated
+}
+
+type reasoningUsageStream struct {
+	*io.PipeReader
+	upstream io.Closer
+}
+
+// Close also closes the upstream body, which ends a copy blocked on a read.
+func (s reasoningUsageStream) Close() error {
+	_ = s.PipeReader.Close()
+	return s.upstream.Close()
+}
+
+// newReasoningUsageStream applies reasoningInCompletionUsage to every SSE
+// data line and passes all other bytes through unchanged.
+func newReasoningUsageStream(upstream io.ReadCloser) io.ReadCloser {
+	reader, writer := io.Pipe()
+	go func() {
+		defer upstream.Close()
+		lines := bufio.NewReader(upstream)
+		for {
+			line, readErr := lines.ReadBytes('\n')
+			if len(line) > 0 {
+				if _, err := writer.Write(reasoningUsageSSELine(line)); err != nil {
+					return
+				}
+			}
+			if readErr != nil {
+				if readErr == io.EOF {
+					readErr = nil
+				}
+				_ = writer.CloseWithError(readErr)
+				return
+			}
+		}
+	}()
+	return reasoningUsageStream{PipeReader: reader, upstream: upstream}
+}
+
+func reasoningUsageSSELine(line []byte) []byte {
+	content := bytes.TrimRight(line, "\r\n")
+	payload, ok := bytes.CutPrefix(content, []byte("data:"))
+	if !ok {
+		return line
+	}
+	payload = bytes.TrimSpace(payload)
+	updated := reasoningInCompletionUsage(payload)
+	if bytes.Equal(updated, payload) {
+		return line
+	}
+	rewritten := make([]byte, 0, len(updated)+len(line)-len(content)+6)
+	rewritten = append(rewritten, "data: "...)
+	rewritten = append(rewritten, updated...)
+	return append(rewritten, line[len(content):]...)
 }

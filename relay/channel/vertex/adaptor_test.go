@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -196,6 +198,152 @@ func TestConvertClaudeRequestGeminiModelsUseTheUpstreamFormat(t *testing.T) {
 				assert.Contains(t, string(body), fragment)
 			}
 			assert.NotContains(t, string(body), "anthropic_version")
+		})
+	}
+}
+
+func TestReasoningInCompletionUsage(t *testing.T) {
+	tests := []struct {
+		name     string
+		payload  string
+		expected string
+	}{
+		{
+			name:     "Vertex counts reasoning outside completion",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":186,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+		},
+		{
+			name:     "tool-use prompt tokens in the total",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":210,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":186,"total_tokens":210,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+		},
+		{
+			name:     "OpenAI semantics already include reasoning",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":186,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":186,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+		},
+		{
+			name:     "no reasoning",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":23,"completion_tokens_details":{"reasoning_tokens":0}}}`,
+		},
+		{
+			name:     "missing total",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+		},
+		{
+			name:     "no usage object",
+			payload:  `{"choices":[{"delta":{"content":"reasoning_tokens"}}]}`,
+			expected: `{"choices":[{"delta":{"content":"reasoning_tokens"}}]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.JSONEq(t, tt.expected, string(reasoningInCompletionUsage([]byte(tt.payload))))
+		})
+	}
+}
+
+func TestReasoningUsageStreamRewritesOnlyUsageFrames(t *testing.T) {
+	input := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":18,\"total_tokens\":247,\"completion_tokens_details\":{\"reasoning_tokens\":218}}}\r\n\r\n" +
+		"data: [DONE]\n"
+	stream := newReasoningUsageStream(io.NopCloser(strings.NewReader(input)))
+	output, err := io.ReadAll(stream)
+	require.NoError(t, err)
+	require.NoError(t, stream.Close())
+
+	lines := strings.Split(string(output), "\r\n")
+	require.Len(t, lines, 5)
+	assert.Equal(t, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", lines[0])
+	assert.Equal(t, "", lines[1])
+	usage, ok := strings.CutPrefix(lines[2], "data: ")
+	require.True(t, ok)
+	assert.JSONEq(t, `{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":236,"total_tokens":247,"completion_tokens_details":{"reasoning_tokens":218}}}`, usage)
+	assert.Equal(t, "data: [DONE]\n", lines[4])
+}
+
+func TestDoResponseBillsGeminiReasoningTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatOpenAI,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "gemini-3.8-flash",
+			ChannelOtherSettings: dto.ChannelOtherSettings{
+				VertexGeminiOpenAICompatEnabled: true,
+			},
+		},
+	}
+	adaptor := &Adaptor{}
+	adaptor.Init(info)
+	require.Equal(t, RequestModeOpenSource, adaptor.RequestMode)
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"id":"r","object":"chat.completion","model":"google/gemini-3.8-flash",` +
+			`"choices":[{"index":0,"message":{"role":"assistant","content":"391"},"finish_reason":"stop"}],` +
+			`"usage":{"prompt_tokens":20,"completion_tokens":3,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`)),
+	}
+
+	usage, newAPIError := adaptor.DoResponse(c, resp, info)
+	require.Nil(t, newAPIError)
+
+	billed, ok := usage.(*dto.Usage)
+	require.True(t, ok)
+	assert.Equal(t, 20, billed.PromptTokens)
+	assert.Equal(t, 186, billed.CompletionTokens)
+	assert.Equal(t, 206, billed.TotalTokens)
+	assert.Contains(t, recorder.Body.String(), `"completion_tokens":186`)
+}
+
+func TestGeminiResponsesRequestsUseNativeGemini(t *testing.T) {
+	tests := []struct {
+		name    string
+		model   string
+		wantErr bool
+	}{
+		{name: "Gemini with OpenAI compatibility on", model: "gemini-3.8-flash"},
+		{name: "Llama stays unsupported", model: "meta-llama-3-70b-instruct", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{
+				RelayMode:       relayconstant.RelayModeResponses,
+				RelayFormat:     types.RelayFormatOpenAIResponses,
+				OriginModelName: "gemini-flash",
+				ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType:       constant.ChannelTypeVertexAi,
+					UpstreamModelName: tt.model,
+					ChannelOtherSettings: dto.ChannelOtherSettings{
+						VertexGeminiOpenAICompatEnabled: true,
+					},
+				},
+			}
+			var request dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(`{"model":"gemini-flash","input":"Write add(a,b).","max_output_tokens":64}`, &request))
+			adaptor := &Adaptor{}
+			adaptor.Init(info)
+
+			converted, err := adaptor.ConvertOpenAIResponsesRequest(c, info, request)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, RequestModeGemini, adaptor.RequestMode)
+			body, err := common.Marshal(converted)
+			require.NoError(t, err)
+			assert.Contains(t, string(body), `"contents":`)
+			assert.Contains(t, string(body), "Write add(a,b).")
 		})
 	}
 }

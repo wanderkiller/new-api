@@ -7381,6 +7381,8 @@
     "Use this token for API authentication": "Используйте этот токен для аутентификации API",
     "Use tier(name, fixed(amount)) for a USD price per request. Group and request multipliers still apply.": "Используйте tier(name, fixed(amount)) для цены за запрос в USD. Множители группы и запроса по-прежнему применяются.",
     "Use Vertex AI v1beta1 endpoint": "Использовать эндпоинт Vertex AI v1beta1",
+    "Use the OpenAI-compatible endpoint for Gemini": "Использовать OpenAI-совместимый эндпоинт для Gemini",
+    "Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.": "Отправляет запросы Gemini Chat Completions и Claude Messages этого канала Vertex на OpenAI-совместимый эндпоинт Vertex AI. Запросы Responses и нативные запросы Gemini используют эндпоинт Gemini.",
     "Use your Passkey": "Используйте свой ключ доступа",
     "used": "использовано",
     "Used": "Использовано",

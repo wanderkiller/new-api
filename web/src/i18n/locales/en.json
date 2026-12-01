@@ -7381,6 +7381,8 @@
     "Use this token for API authentication": "Use this token for API authentication",
     "Use tier(name, fixed(amount)) for a USD price per request. Group and request multipliers still apply.": "Use tier(name, fixed(amount)) for a USD price per request. Group and request multipliers still apply.",
     "Use Vertex AI v1beta1 endpoint": "Use Vertex AI v1beta1 endpoint",
+    "Use the OpenAI-compatible endpoint for Gemini": "Use the OpenAI-compatible endpoint for Gemini",
+    "Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.": "Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.",
     "Use your Passkey": "Use your Passkey",
     "used": "used",
     "Used": "Used",

@@ -1,6 +1,7 @@
 package vertex
 
 import (
+	"bufio"
 	"bytes"
 	"io"
 	"net/http"
@@ -32,6 +33,8 @@ func TestAdaptorInitGeminiOpenAICompatibilityRouting(t *testing.T) {
 		model               string
 		enabled             bool
 		reasoningConversion *dto.ReasoningConversionState
+		relayFormat         types.RelayFormat
+		keyType             dto.VertexKeyType
 		requestMode         int
 	}{
 		{name: "Gemini defaults to native", model: "gemini-3.7-flash", requestMode: RequestModeGemini},
@@ -43,17 +46,28 @@ func TestAdaptorInitGeminiOpenAICompatibilityRouting(t *testing.T) {
 		{name: "Claude remains Claude", model: "claude-sonnet-4", enabled: true, requestMode: RequestModeClaude},
 		{name: "Llama remains OpenAI compatibility", model: "meta-llama-3-70b-instruct", enabled: true, requestMode: RequestModeOpenSource},
 		{name: "MaaS remains OpenAI compatibility", model: "qwen2.5-72b-maas", enabled: true, requestMode: RequestModeOpenSource},
+		{name: "Claude Messages client uses OpenAI compatibility", model: "gemini-3.7-flash", enabled: true, relayFormat: types.RelayFormatClaude, requestMode: RequestModeOpenSource},
+		{name: "native Gemini client stays native", model: "gemini-3.7-flash", enabled: true, relayFormat: types.RelayFormatGemini, requestMode: RequestModeGemini},
+		{name: "Responses client stays native", model: "gemini-3.7-flash", enabled: true, relayFormat: types.RelayFormatOpenAIResponses, requestMode: RequestModeGemini},
+		{name: "embedding client stays native", model: "gemini-embedding-001", enabled: true, relayFormat: types.RelayFormatEmbedding, requestMode: RequestModeGemini},
+		{name: "API key credentials stay native", model: "gemini-3.7-flash", enabled: true, keyType: dto.VertexKeyTypeAPIKey, requestMode: RequestModeGemini},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			relayFormat := tt.relayFormat
+			if relayFormat == "" {
+				relayFormat = types.RelayFormatOpenAI
+			}
 			adaptor := &Adaptor{}
 			adaptor.Init(&relaycommon.RelayInfo{
 				ReasoningConversion: tt.reasoningConversion,
+				RelayFormat:         relayFormat,
 				ChannelMeta: &relaycommon.ChannelMeta{
 					UpstreamModelName: tt.model,
 					ChannelOtherSettings: dto.ChannelOtherSettings{
 						VertexGeminiOpenAICompatEnabled: tt.enabled,
+						VertexKeyType:                   tt.keyType,
 					},
 				},
 			})
@@ -78,7 +92,7 @@ func TestConvertOpenAIRequestGeminiOpenAICompatibilityPrefixesModel(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			request := &dto.GeneralOpenAIRequest{Model: tt.requestModel}
-			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{
 				UpstreamModelName: tt.upstreamModel,
 				ChannelOtherSettings: dto.ChannelOtherSettings{
 					VertexGeminiOpenAICompatEnabled: true,
@@ -137,7 +151,7 @@ func TestConvertOpenAIRequestGeminiOpenAICompatibilitySignsUnsignedToolCallSteps
 			{Role: "tool", ToolCallId: "call_c", Content: "{}"},
 		},
 	}
-	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{
 		UpstreamModelName: "gemini-3.8-flash",
 		ChannelOtherSettings: dto.ChannelOtherSettings{
 			VertexGeminiOpenAICompatEnabled: true,
@@ -234,6 +248,16 @@ func TestReasoningInCompletionUsage(t *testing.T) {
 			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":183}}}`,
 		},
 		{
+			name:     "counts whose sum would overflow",
+			payload:  `{"usage":{"prompt_tokens":0,"completion_tokens":4611686018427387904,"total_tokens":10,"completion_tokens_details":{"reasoning_tokens":4611686018427387904}}}`,
+			expected: `{"usage":{"prompt_tokens":0,"completion_tokens":4611686018427387904,"total_tokens":10,"completion_tokens_details":{"reasoning_tokens":4611686018427387904}}}`,
+		},
+		{
+			name:     "negative completion",
+			payload:  `{"usage":{"prompt_tokens":20,"completion_tokens":-100,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+			expected: `{"usage":{"prompt_tokens":20,"completion_tokens":-100,"total_tokens":206,"completion_tokens_details":{"reasoning_tokens":183}}}`,
+		},
+		{
 			name:     "no usage object",
 			payload:  `{"choices":[{"delta":{"content":"reasoning_tokens"}}]}`,
 			expected: `{"choices":[{"delta":{"content":"reasoning_tokens"}}]}`,
@@ -251,7 +275,7 @@ func TestReasoningUsageStreamRewritesOnlyUsageFrames(t *testing.T) {
 	input := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n" +
 		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":18,\"total_tokens\":247,\"completion_tokens_details\":{\"reasoning_tokens\":218}}}\r\n\r\n" +
 		"data: [DONE]\n"
-	stream := newReasoningUsageStream(io.NopCloser(strings.NewReader(input)))
+	stream := newReasoningUsageStream(io.NopCloser(strings.NewReader(input)), 1<<20)
 	output, err := io.ReadAll(stream)
 	require.NoError(t, err)
 	require.NoError(t, stream.Close())
@@ -346,4 +370,84 @@ func TestGeminiResponsesRequestsUseNativeGemini(t *testing.T) {
 			assert.Contains(t, string(body), "Write add(a,b).")
 		})
 	}
+}
+
+func TestReasoningUsageStreamFailsOnOverlongLine(t *testing.T) {
+	input := "data: {\"choices\":[]}\n" + "data: " + strings.Repeat("x", 128) + "\n"
+	stream := newReasoningUsageStream(io.NopCloser(strings.NewReader(input)), 64)
+	output, err := io.ReadAll(stream)
+
+	require.ErrorIs(t, err, bufio.ErrTooLong)
+	assert.Equal(t, "data: {\"choices\":[]}\n", string(output))
+}
+
+func TestChatRoutedToResponsesStaysUnsupported(t *testing.T) {
+	info := &relaycommon.RelayInfo{
+		RelayMode:   relayconstant.RelayModeChatCompletions,
+		RelayFormat: types.RelayFormatOpenAI,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeVertexAi,
+			UpstreamModelName: "gemini-3.8-flash",
+		},
+	}
+	adaptor := &Adaptor{}
+	adaptor.Init(info)
+	require.Equal(t, RequestModeGemini, adaptor.RequestMode)
+
+	_, err := adaptor.ConvertOpenAIResponsesRequest(nil, info, dto.OpenAIResponsesRequest{Model: "gemini-flash"})
+	require.Error(t, err)
+}
+
+func TestDoResponseClaudeStreamBillsReasoningAndStartsOnce(t *testing.T) {
+	oldMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldMode) })
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Set(common.RequestIdKey, "vertex-claude-stream")
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		IsStream:    true,
+		DisablePing: true,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelType:       constant.ChannelTypeVertexAi,
+			UpstreamModelName: "gemini-3.8-flash",
+			ChannelOtherSettings: dto.ChannelOtherSettings{
+				VertexGeminiOpenAICompatEnabled: true,
+			},
+		},
+	}
+	adaptor := &Adaptor{}
+	adaptor.Init(info)
+	require.Equal(t, RequestModeOpenSource, adaptor.RequestMode)
+	body := strings.Join([]string{
+		`data: {"id":"r","object":"chat.completion.chunk","model":"google/gemini-3.8-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"def add(a, b): return a + b"}}]}`,
+		``,
+		`data: {"id":"r","object":"chat.completion.chunk","model":"google/gemini-3.8-flash","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":18,"total_tokens":247,"completion_tokens_details":{"reasoning_tokens":218}}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	usage, newAPIError := adaptor.DoResponse(c, resp, info)
+	require.Nil(t, newAPIError)
+
+	billed, ok := usage.(*dto.Usage)
+	require.True(t, ok)
+	assert.Equal(t, 11, billed.PromptTokens)
+	assert.Equal(t, 236, billed.CompletionTokens)
+	got := recorder.Body.String()
+	assert.Equal(t, 1, strings.Count(got, "event: message_start\n"))
+	assert.Contains(t, got, `"output_tokens":236`)
+	assert.Contains(t, got, "def add(a, b)")
 }

@@ -7381,6 +7381,8 @@
     "Use this token for API authentication": "Sử dụng token này để xác thực API",
     "Use tier(name, fixed(amount)) for a USD price per request. Group and request multipliers still apply.": "Dùng tier(name, fixed(amount)) để đặt giá USD cho mỗi yêu cầu. Hệ số nhóm và yêu cầu vẫn được áp dụng.",
     "Use Vertex AI v1beta1 endpoint": "Dùng endpoint Vertex AI v1beta1",
+    "Use the OpenAI-compatible endpoint for Gemini": "Dùng endpoint tương thích OpenAI cho Gemini",
+    "Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.": "Gửi các yêu cầu Gemini Chat Completions và Claude Messages của kênh Vertex này tới endpoint tương thích OpenAI của Vertex AI. Yêu cầu Responses và Gemini gốc vẫn dùng endpoint Gemini.",
     "Use your Passkey": "Sử dụng Passkey của bạn",
     "used": "đã sử dụng, cũ",
     "Used": "Đã sử dụng",

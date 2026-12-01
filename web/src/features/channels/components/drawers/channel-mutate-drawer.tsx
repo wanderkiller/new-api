@@ -332,6 +332,7 @@ const SENSITIVE_FORM_FIELDS = [
   'vertex_key_type',
   'vertex_project_id',
   'vertex_api_version',
+  'vertex_gemini_openai_compat_enabled',
   'aws_key_type',
   'aws_api_type',
   'azure_responses_version',
@@ -4184,6 +4185,33 @@ export function ChannelMutateDrawer({
                     </FormItem>
                   )}
                 />
+                {vertexKeyType !== 'api_key' && (
+                  <FormField
+                    control={form.control}
+                    name='vertex_gemini_openai_compat_enabled'
+                    render={({ field }) => (
+                      <FormItem className='flex items-center justify-between'>
+                        <div className='space-y-0.5'>
+                          <FormLabel>
+                            {t('Use the OpenAI-compatible endpoint for Gemini')}
+                          </FormLabel>
+                          <FormDescription>
+                            {t(
+                              'Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.'
+                            )}
+                          </FormDescription>
+                        </div>
+                        <FormControl>
+                          <Switch
+                            disabled={sensitiveLocked}
+                            checked={field.value === true}
+                            onCheckedChange={field.onChange}
+                          />
+                        </FormControl>
+                      </FormItem>
+                    )}
+                  />
+                )}
                 {vertexKeyType === 'api_key' && (
                   <FormField
                     control={form.control}

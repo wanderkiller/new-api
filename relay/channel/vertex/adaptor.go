@@ -6,17 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	envconstant "github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -159,15 +162,27 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 		// open source models
 		strings.Contains(info.UpstreamModelName, "-maas") {
 		a.RequestMode = RequestModeOpenSource
-	} else if info.ChannelOtherSettings.VertexGeminiOpenAICompatEnabled &&
-		info.RelayMode != constant.RelayModeResponses &&
-		isVertexGeminiOpenAICompatibleModel(info) {
-		// The OpenAI-compatible endpoint serves Chat Completions only, so a
-		// Responses request uses the native Gemini conversion.
+	} else if usesVertexGeminiOpenAICompat(info) {
 		a.RequestMode = RequestModeOpenSource
 	} else {
 		a.RequestMode = RequestModeGemini
 	}
+}
+
+// usesVertexGeminiOpenAICompat reports whether a Gemini request goes to
+// Vertex's OpenAI-compatible endpoint. That endpoint serves Chat Completions
+// only, so only Chat Completions and Claude Messages requests (converted to
+// chat) use it; Responses and native Gemini requests stay native. API key
+// credentials have no OpenAI-compatible URL and stay native too.
+func usesVertexGeminiOpenAICompat(info *relaycommon.RelayInfo) bool {
+	if !info.ChannelOtherSettings.VertexGeminiOpenAICompatEnabled ||
+		info.ChannelOtherSettings.VertexKeyType == dto.VertexKeyTypeAPIKey {
+		return false
+	}
+	if info.RelayFormat != types.RelayFormatOpenAI && info.RelayFormat != types.RelayFormatClaude {
+		return false
+	}
+	return isVertexGeminiOpenAICompatibleModel(info)
 }
 
 func isVertexGeminiModel(modelName string) bool {
@@ -440,7 +455,11 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 }
 
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
-	if a.RequestMode != RequestModeGemini || !isVertexGeminiModel(info.UpstreamModelName) {
+	// Only a client Responses request is answered by the Gemini Responses
+	// handlers; a chat request routed to Responses expects an OpenAI
+	// Responses upstream, which Vertex does not have.
+	if info.RelayFormat != types.RelayFormatOpenAIResponses ||
+		a.RequestMode != RequestModeGemini || !isVertexGeminiModel(info.UpstreamModelName) {
 		return nil, errors.New("not implemented")
 	}
 	geminiAdaptor := gemini.Adaptor{}
@@ -460,7 +479,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
-	if info.RelayMode == constant.RelayModeResponses && a.RequestMode == RequestModeGemini {
+	if info.RelayFormat == types.RelayFormatOpenAIResponses && a.RequestMode == RequestModeGemini {
 		if info.IsStream {
 			return gemini.GeminiResponsesStreamHandler(c, info, resp)
 		}
@@ -537,7 +556,11 @@ func countReasoningInCompletionTokens(resp *http.Response, stream bool) *types.N
 		return nil
 	}
 	if stream {
-		resp.Body = newReasoningUsageStream(resp.Body)
+		maxLine := helper.DefaultMaxScannerBufferSize
+		if envconstant.StreamScannerMaxBufferMB > 0 {
+			maxLine = envconstant.StreamScannerMaxBufferMB << 20
+		}
+		resp.Body = newReasoningUsageStream(resp.Body, maxLine)
 		return nil
 	}
 	body, err := io.ReadAll(resp.Body)
@@ -566,7 +589,13 @@ func reasoningInCompletionUsage(payload []byte) []byte {
 	completion := usage.Get("completion_tokens").Int()
 	reasoning := usage.Get("completion_tokens_details.reasoning_tokens").Int()
 	total := usage.Get("total_tokens").Int()
-	if prompt < 0 || completion < 0 || reasoning <= 0 || prompt+completion+reasoning > total {
+	// Bounding every count by int32 keeps the sums below exact.
+	for _, count := range []int64{prompt, completion, reasoning, total} {
+		if count < 0 || count > math.MaxInt32 {
+			return payload
+		}
+	}
+	if reasoning == 0 || prompt+completion+reasoning > total {
 		return payload
 	}
 	updated, err := sjson.SetBytes(payload, "usage.completion_tokens", completion+reasoning)
@@ -588,27 +617,29 @@ func (s reasoningUsageStream) Close() error {
 }
 
 // newReasoningUsageStream applies reasoningInCompletionUsage to every SSE
-// data line and passes all other bytes through unchanged.
-func newReasoningUsageStream(upstream io.ReadCloser) io.ReadCloser {
+// data line and passes all other bytes through unchanged. A line longer than
+// maxLine fails the stream, as the relay stream scanner does.
+func newReasoningUsageStream(upstream io.ReadCloser, maxLine int) io.ReadCloser {
 	reader, writer := io.Pipe()
 	go func() {
 		defer upstream.Close()
-		lines := bufio.NewReader(upstream)
-		for {
-			line, readErr := lines.ReadBytes('\n')
-			if len(line) > 0 {
-				if _, err := writer.Write(reasoningUsageSSELine(line)); err != nil {
-					return
-				}
+		lines := bufio.NewScanner(upstream)
+		lines.Buffer(make([]byte, 0, min(64<<10, maxLine)), maxLine)
+		lines.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+			if i := bytes.IndexByte(data, '\n'); i >= 0 {
+				return i + 1, data[:i+1], nil
 			}
-			if readErr != nil {
-				if readErr == io.EOF {
-					readErr = nil
-				}
-				_ = writer.CloseWithError(readErr)
+			if atEOF && len(data) > 0 {
+				return len(data), data, nil
+			}
+			return 0, nil, nil
+		})
+		for lines.Scan() {
+			if _, err := writer.Write(reasoningUsageSSELine(lines.Bytes())); err != nil {
 				return
 			}
 		}
+		_ = writer.CloseWithError(lines.Err())
 	}()
 	return reasoningUsageStream{PipeReader: reader, upstream: upstream}
 }

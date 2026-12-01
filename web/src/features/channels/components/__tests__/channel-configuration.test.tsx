@@ -3737,3 +3737,49 @@ test.each([true, false])(
     }
   }
 )
+
+test('a Vertex channel saves the Gemini OpenAI-compatible endpoint switch', async () => {
+  editingChannel.type = 41
+  editingChannel.models = 'gemini-3.8-flash'
+  editingChannel.other = 'global'
+  editingChannel.settings = JSON.stringify({
+    vertex_key_type: 'json',
+    vertex_gemini_openai_compat_enabled: true,
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+
+  const compat = await screen.findByRole('switch', {
+    name: 'Use the OpenAI-compatible endpoint for Gemini',
+  })
+  expect(compat).toBeChecked()
+  await user.click(compat)
+  expect(compat).not.toBeChecked()
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { settings: string }
+  expect(JSON.parse(payload.settings)).toMatchObject({
+    vertex_key_type: 'json',
+    vertex_gemini_openai_compat_enabled: false,
+  })
+})
+
+test('a Vertex channel with API key credentials hides the Gemini OpenAI-compatible endpoint switch', async () => {
+  editingChannel.type = 41
+  editingChannel.models = 'gemini-3.8-flash'
+  editingChannel.settings = JSON.stringify({ vertex_key_type: 'api_key' })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+
+  await screen.findByRole('switch', { name: 'Use Vertex AI v1beta1 endpoint' })
+  expect(
+    screen.queryByRole('switch', {
+      name: 'Use the OpenAI-compatible endpoint for Gemini',
+    })
+  ).toBeNull()
+})

@@ -7381,6 +7381,8 @@
     "Use this token for API authentication": "使用此令牌進行 API 身份驗證",
     "Use tier(name, fixed(amount)) for a USD price per request. Group and request multipliers still apply.": "使用 tier(name, fixed(amount)) 設定以美元計價的每次請求價格。分組倍率和請求倍率仍然生效。",
     "Use Vertex AI v1beta1 endpoint": "使用 Vertex AI v1beta1 端點",
+    "Use the OpenAI-compatible endpoint for Gemini": "Gemini 使用 OpenAI 相容端點",
+    "Sends Gemini Chat Completions and Claude Messages requests on this Vertex channel to the Vertex AI OpenAI-compatible endpoint. Responses and native Gemini requests keep the Gemini endpoint.": "此 Vertex 渠道上的 Gemini Chat Completions 和 Claude Messages 請求發往 Vertex AI 的 OpenAI 相容端點。Responses 和原生 Gemini 請求仍使用 Gemini 端點。",
     "Use your Passkey": "使用您的通行金鑰",
     "used": "已使用",
     "Used": "已使用",

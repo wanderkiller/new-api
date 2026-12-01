@@ -211,6 +211,10 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 		}
 
 		info.ClaudeConvertInfo.Usage = usage
+		// Count the final frame like HandleStreamFormat counts the others, so
+		// a stream whose first frame was its only earlier frame does not get a
+		// second message_start.
+		info.SendResponseCount++
 
 		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 		if err != nil {

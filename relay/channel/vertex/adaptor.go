@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
@@ -435,7 +436,18 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	} else if a.RequestMode == RequestModeOpenSource {
 		if info.ChannelOtherSettings.VertexGeminiOpenAICompatEnabled &&
 			isVertexGeminiOpenAICompatibleModel(info) {
-			request.Model = "google/" + strings.TrimPrefix(info.UpstreamModelName, "google/")
+			upstreamModel := strings.TrimPrefix(info.UpstreamModelName, "google/")
+			request.Model = "google/" + upstreamModel
+			// Vertex forwards reasoning_effort to thinkingLevel verbatim and
+			// rejects levels the model lacks (Gemini 4: minimal; Argon/Carbon:
+			// xhigh). Apply the native path's per-model level table; budget
+			// models and unknown models keep the client's value.
+			if effort, err := reasoning.ParseEffort(request.ReasoningEffort); err == nil && effort != "" {
+				render, err := reasoning.RenderGemini(strings.ToLower(upstreamModel), reasoning.Intent{Effort: effort}, nil, 0)
+				if err == nil && render.Config != nil && render.Config.ThinkingLevel != "" {
+					request.ReasoningEffort = strings.ToLower(render.Config.ThinkingLevel)
+				}
+			}
 			if model_setting.GetGeminiSettings().FunctionCallThoughtSignatureEnabled {
 				attachThoughtSignatureBypass(request)
 			}

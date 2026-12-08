@@ -1,4 +1,4 @@
 FROM new-api-patched:v1.0.0-rc.52-vibe2
 COPY new-api /new-api
 COPY LICENSE NOTICE THIRD-PARTY-LICENSES.md /licenses/
-LABEL org.opencontainers.image.version="v1.0.0-rc.52-vibe3" org.opencontainers.image.source="https://github.com/QuantumNous/new-api" local.vertex-patch="rc52 + vertex compat + thought-signature bypass + Claude/Responses routing for Gemini + reasoning-token billing (branch deploy-rc52)"
+LABEL org.opencontainers.image.version="v1.0.0-rc.52-vibe4" org.opencontainers.image.source="https://github.com/QuantumNous/new-api" local.vertex-patch="rc52 + vertex compat + thought-signature bypass + Claude/Responses routing for Gemini + reasoning-token billing + Gemini compat thinking-level mapping (branch deploy-rc52)"

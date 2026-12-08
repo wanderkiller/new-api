@@ -111,6 +111,44 @@ func TestConvertOpenAIRequestGeminiOpenAICompatibilityPrefixesModel(t *testing.T
 	}
 }
 
+func TestConvertOpenAIRequestGeminiOpenAICompatibilityMapsReasoningEffort(t *testing.T) {
+	tests := []struct {
+		model    string
+		effort   string
+		expected string
+	}{
+		{model: "gemini-4-neon", effort: "minimal", expected: "low"},
+		{model: "gemini-4-neon", effort: "xhigh", expected: "xhigh"},
+		{model: "gemini-4-hydrogen", effort: "max", expected: "xhigh"},
+		{model: "gemini-4-argon", effort: "xhigh", expected: "high"},
+		{model: "gemini-4-carbon", effort: "none", expected: "low"},
+		{model: "gemini-4-carbon", effort: "medium", expected: "medium"},
+		{model: "gemini-3.7-flash", effort: "minimal", expected: "minimal"},
+		{model: "gemini-2.5-flash", effort: "minimal", expected: "minimal"},
+		{model: "gemini-4-neon", effort: "", expected: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.model+"/"+tt.effort, func(t *testing.T) {
+			request := &dto.GeneralOpenAIRequest{Model: tt.model, ReasoningEffort: tt.effort}
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, ChannelMeta: &relaycommon.ChannelMeta{
+				UpstreamModelName: tt.model,
+				ChannelOtherSettings: dto.ChannelOtherSettings{
+					VertexGeminiOpenAICompatEnabled: true,
+				},
+			}}
+			adaptor := &Adaptor{}
+			adaptor.Init(info)
+
+			convertedValue, err := adaptor.ConvertOpenAIRequest(nil, info, request)
+			require.NoError(t, err)
+			converted, ok := convertedValue.(*dto.GeneralOpenAIRequest)
+			require.True(t, ok)
+			assert.Equal(t, tt.expected, converted.ReasoningEffort)
+		})
+	}
+}
+
 func TestGeminiOpenAICompatibilityPreservesThoughtSignatureResponse(t *testing.T) {
 	const upstreamResponse = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"google/gemini-3.7-flash","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_current_time","arguments":"{}"},"extra_content":{"google":{"thought_signature":"signature-value"}}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
 
